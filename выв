@@ -1,0 +1,242 @@
+import asyncio
+import logging
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from config import token
+
+TOKEN = token
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+async def ban_all_members(message: types.Message, bot: Bot):
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эта команда работает только в группах.")
+        return
+
+    try:
+        sender = message.from_user
+        chat_member_sender = await bot.get_chat_member(message.chat.id, sender.id)
+
+        if not chat_member_sender.status in ("administrator", "creator"):
+            await message.reply("Только администраторы могут использовать /banALL.")
+            return
+    except Exception as e:
+        logger.error(f"Ошибка при проверке прав: {e}")
+        await message.reply("Не удалось проверить ваши права администратора.")
+        return
+
+    progress_msg = await message.reply("Начинаю бан всех участников... Пожалуйста, подождите.")
+
+    try:
+        admins = await bot.get_chat_administrators(message.chat.id)
+        creator_id = None
+        admin_ids = set()
+
+        for admin in admins:
+            admin_ids.add(admin.user.id)
+            if admin.status == "creator":
+                creator_id = admin.user.id
+
+        banned_count = 0
+        error_count = 0
+        offset = 0
+        limit = 100
+
+        while True:
+            try:
+                members = await bot.get_chat_members(message.chat.id, offset=offset, limit=limit)
+                if not members:
+                    break
+
+                for member in members:
+                    user = member.user
+
+                    if user.id == bot.id:
+                        continue
+                    if creator_id and user.id == creator_id:
+                        continue
+
+                    if member.status == "kicked":
+                        continue
+
+                    try:
+                        await bot.ban_chat_member(message.chat.id, user.id)
+                        banned_count += 1
+                        await asyncio.sleep(0.05)
+
+                        if banned_count % 10 == 0:
+                            await progress_msg.edit_text(
+                                f"Прогресс: забанено {banned_count} пользователей..."
+                            )
+
+                    except TelegramRetryAfter as e:
+                        logger.warning(f"Rate limit, ждём {e.retry_after} секунд")
+                        await asyncio.sleep(e.retry_after)
+                        await bot.ban_chat_member(message.chat.id, user.id)
+                        banned_count += 1
+                    except Exception as e:
+                        error_count += 1
+                        logger.error(f"Не удалось забанить {user.id} ({user.first_name}): {e}")
+
+                if len(members) < limit:
+                    break
+
+                offset += limit
+                await asyncio.sleep(0.2)
+
+            except TelegramNetworkError as e:
+                logger.error(f"Сетевая ошибка при получении участников: {e}")
+                await asyncio.sleep(2)
+                continue
+
+        await progress_msg.edit_text(
+            f"Бан завершён!\n\n"
+            f"Статистика:\n"
+            f"Забанено: {banned_count}\n"
+            f"Ошибок: {error_count}\n"
+            f"Создатель чата и бот не тронуты\n\n"
+            f"Для разбана используйте /unbanALL"
+        )
+
+    except Exception as e:
+        logger.error(f"Критическая ошибка при бане: {e}")
+        await progress_msg.edit_text(f"Ошибка: {e}")
+
+
+async def unban_all_members(message: types.Message, bot: Bot):
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эта команда работает только в группах.")
+        return
+
+    sender = message.from_user
+    chat_member_sender = await bot.get_chat_member(message.chat.id, sender.id)
+
+    if not chat_member_sender.status in ("administrator", "creator"):
+        await message.reply("Только администраторы могут использовать /unbanALL.")
+        return
+
+    progress_msg = await message.reply("Начинаю разбан всех пользователей...")
+
+    try:
+        banned = await bot.get_chat_members(message.chat.id, filter="kicked")
+
+        unbanned_count = 0
+        for member in banned:
+            try:
+                await bot.unban_chat_member(message.chat.id, member.user.id)
+                unbanned_count += 1
+                await asyncio.sleep(0.05)
+            except Exception as e:
+                logger.error(f"Не удалось разбанить {member.user.id}: {e}")
+
+        await progress_msg.edit_text(f"Разбанено пользователей: {unbanned_count}")
+    except Exception as e:
+        await progress_msg.edit_text(f"Ошибка при разбане: {e}")
+
+
+class TelegramBot:
+    def __init__(self, token: str):
+        self.token = token
+        self.bot = None
+        self.dp = None
+        self.is_running = False
+
+    async def setup(self):
+        session = AiohttpSession(timeout=30)
+
+        self.bot = Bot(
+            token=self.token,
+            session=session,
+            default=DefaultBotProperties(parse_mode="HTML")
+        )
+        self.dp = Dispatcher()
+
+        @self.dp.message(Command("banALL"))
+        async def ban_cmd(message: types.Message):
+            await ban_all_members(message, self.bot)
+
+        @self.dp.message(Command("unbanALL"))
+        async def unban_cmd(message: types.Message):
+            await unban_all_members(message, self.bot)
+
+        @self.dp.message(lambda message: message.new_chat_members is not None)
+        async def new_member_handler(message: types.Message):
+            for new_member in message.new_chat_members:
+                if new_member.id != self.bot.id:
+                    await message.reply("I accepted a new user!")
+                    try:
+                        await self.bot.approve_chat_join_request(message.chat.id, new_member.id)
+                    except Exception as e:
+                        logger.error(f"Не удалось одобрить запрос: {e}")
+
+        logger.info("Бот успешно настроен")
+
+    async def start_with_retry(self, max_retries: int = 10, retry_delay: int = 5):
+        retry_count = 0
+
+        while retry_count < max_retries:
+            try:
+                logger.info(f"Попытка подключения {retry_count + 1}/{max_retries}")
+
+                me = await self.bot.get_me()
+                logger.info(f"Бот запущен: @{me.username}")
+
+                await self.dp.start_polling(
+                    self.bot,
+                    polling_timeout=30,
+                    handle_signals=True
+                )
+                return
+
+            except TelegramNetworkError as e:
+                retry_count += 1
+                logger.error(f"Сетевая ошибка: {e}")
+
+                if retry_count < max_retries:
+                    wait_time = retry_delay * retry_count
+                    logger.info(f"Переподключение через {wait_time} секунд... (попытка {retry_count}/{max_retries})")
+                    await asyncio.sleep(wait_time)
+                else:
+                    logger.critical("Превышено максимальное количество попыток подключения")
+                    raise
+
+            except Exception as e:
+                logger.critical(f"Неожиданная ошибка: {e}")
+                raise
+
+    async def stop(self):
+        if self.bot:
+            await self.bot.session.close()
+            logger.info("Бот остановлен")
+
+
+async def main():
+    bot_instance = TelegramBot(TOKEN)
+
+    try:
+        await bot_instance.setup()
+        await bot_instance.start_with_retry(max_retries=10, retry_delay=5)
+    except KeyboardInterrupt:
+        logger.info("Получен сигнал остановки")
+    except Exception as e:
+        logger.critical(f"Фатальная ошибка: {e}")
+    finally:
+        await bot_instance.stop()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Программа завершена пользователем")
+    except Exception as e:
+        logger.critical(f"Критическая ошибка при запуске: {e}")
+        input("Нажмите Enter для выхода...")
